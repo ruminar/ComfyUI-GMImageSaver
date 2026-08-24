@@ -75,7 +75,7 @@ The node saves JPEG files only. It does not return a preview or pass the input i
 - `label`: Additional filename and directory label, such as a checkpoint name
 - `comment`: Text stored in the JPEG comment field
 
-If `output_dir` is not connected or is empty, the standard ComfyUI output directory is used. Relative paths are resolved below the standard output directory. Absolute paths are used directly. Relative paths containing parent-directory traversal (`..`) are rejected.
+If `output_dir` is not connected or is empty, the standard ComfyUI output directory is used. Relative paths are resolved below the standard output directory. Absolute paths are used directly. Relative paths containing parent-directory traversal (`..`) are rejected. Windows-style drive-relative paths such as `C:foo` or `D:foo` are also rejected; use `foo` for a path below the ComfyUI output directory or `D:\foo` for an absolute path.
 
 ## JPEG comment handling
 
@@ -166,7 +166,7 @@ image_meinamix_v11_0001.jpg
 image_meinamix_v11_20260601_1423_0001.jpg
 ```
 
-The timestamp is captured once per node execution, so every image in a batch uses the same date and time component. Counters are zero-padded to at least four digits.
+The timestamp is captured once per node execution, so every image in a batch uses the same date and time component. Counters are zero-padded to at least four digits and continue beyond 9999. Output names are reserved atomically, so concurrent writers retry with the next available counter instead of overwriting an existing JPEG.
 
 ## JPEG settings
 
