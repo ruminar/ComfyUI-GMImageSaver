@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 from datetime import datetime
 from pathlib import PurePath
-from typing import Any, List, Optional, Tuple
+from typing import Any, BinaryIO, List, Optional, Tuple
 
 import numpy as np
 
@@ -52,6 +52,7 @@ SUBSAMPLING_TO_GM = {
 
 INVALID_NAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 WHITESPACE_RE = re.compile(r"\s+")
+WINDOWS_DRIVE_RELATIVE_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
 UNSAFE_COMMENT_CHARS_RE = re.compile(
     r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]"
 )
@@ -155,6 +156,14 @@ def _resolve_base_output_dir(output_dir: Optional[str]) -> str:
     raw = str(output_dir).strip()
     if not raw:
         return _get_comfy_output_directory()
+
+    if WINDOWS_DRIVE_RELATIVE_RE.match(raw):
+        raise RuntimeError(
+            "Windows-style drive-relative output_dir is not supported: "
+            f"'{raw}'. Use a normal relative path to save under the ComfyUI "
+            "output directory, or use a fully qualified absolute path such as "
+            r"'D:\foo'."
+        )
 
     if os.path.isabs(raw):
         return os.path.normpath(raw)
@@ -261,10 +270,44 @@ def _next_counter(save_dir: str, stem: str) -> int:
         if not name.startswith(prefix):
             continue
         tail = name[len(prefix):-len(JPEG_EXTENSION)]
-        if len(tail) == 4 and tail.isdigit():
-            max_counter = max(max_counter, int(tail))
+        if len(tail) >= 4 and tail.isdigit():
+            try:
+                existing_counter = int(tail)
+            except ValueError:
+                continue
+            max_counter = max(max_counter, existing_counter)
 
     return max_counter + 1
+
+
+def _reserve_output_file(
+    save_dir: str,
+    stem: str,
+    start_counter: int,
+) -> Tuple[str, int, BinaryIO]:
+    counter = max(1, start_counter)
+
+    while True:
+        filename = f"{stem}_{counter:04}{JPEG_EXTENSION}"
+        out_path = os.path.join(save_dir, filename)
+        try:
+            output_file = open(out_path, "xb")
+        except FileExistsError:
+            counter += 1
+            continue
+        return out_path, counter, output_file
+
+
+def _remove_incomplete_output_file(out_path: str) -> None:
+    try:
+        os.unlink(out_path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        print(
+            "GM Image Saver warning: failed to remove incomplete output file "
+            f"'{out_path}': {exc}"
+        )
 
 
 def _tensor_to_rgb_bytes_and_size(image_tensor) -> Tuple[bytes, int, int]:
@@ -418,58 +461,72 @@ class GMImageJpegSave:
                 comment_file_path = _write_temp_comment_file(comment_bytes)
 
             for image in images:
-                filename = f"{stem}_{counter:04}{JPEG_EXTENSION}"
-                out_path = os.path.join(save_dir, filename)
                 rgb_bytes, width, height = _tensor_to_rgb_bytes_and_size(image)
-
-                cmd = [
-                    gm_cmd,
-                    "convert",
-                    "-size",
-                    f"{width}x{height}",
-                    "-depth",
-                    "8",
-                    "rgb:-",
-                    "-sampling-factor",
-                    sampling_factor,
-                    "-quality",
-                    str(int(quality)),
-                ]
-
-                if progressive:
-                    cmd += ["-interlace", "Plane"]
-
-                if comment_file_path:
-                    cmd += ["-comment", f"@{comment_file_path}"]
-
-                cmd.append(out_path)
+                out_path, counter, output_file = _reserve_output_file(
+                    save_dir,
+                    stem,
+                    counter,
+                )
+                save_succeeded = False
 
                 try:
-                    result = subprocess.run(
-                        cmd,
-                        input=rgb_bytes,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        timeout=GM_TIMEOUT_SECONDS,
-                        shell=False,
-                    )
-                except subprocess.TimeoutExpired as exc:
-                    raise RuntimeError(
-                        f"GraphicsMagick timed out after {GM_TIMEOUT_SECONDS} seconds "
-                        f"while saving '{out_path}'."
-                    ) from exc
-                except OSError as exc:
-                    raise RuntimeError(
-                        f"Failed to execute GraphicsMagick while saving '{out_path}'. "
-                        f"OS error: {exc}"
-                    ) from exc
+                    with output_file:
+                        cmd = [
+                            gm_cmd,
+                            "convert",
+                            "-size",
+                            f"{width}x{height}",
+                            "-depth",
+                            "8",
+                            "rgb:-",
+                            "-sampling-factor",
+                            sampling_factor,
+                            "-quality",
+                            str(int(quality)),
+                        ]
 
-                if result.returncode != 0:
-                    stderr_text = result.stderr.decode(errors="ignore").strip()
-                    raise RuntimeError(
-                        f"GraphicsMagick failed while saving '{out_path}'.\n"
-                        f"stderr: {stderr_text}"
-                    )
+                        if progressive:
+                            cmd += ["-interlace", "Plane"]
+
+                        if comment_file_path:
+                            cmd += ["-comment", f"@{comment_file_path}"]
+
+                        cmd.append("jpg:-")
+
+                        try:
+                            result = subprocess.run(
+                                cmd,
+                                input=rgb_bytes,
+                                stdout=output_file,
+                                stderr=subprocess.PIPE,
+                                timeout=GM_TIMEOUT_SECONDS,
+                                shell=False,
+                            )
+                        except subprocess.TimeoutExpired as exc:
+                            raise RuntimeError(
+                                "GraphicsMagick timed out after "
+                                f"{GM_TIMEOUT_SECONDS} seconds while saving "
+                                f"'{out_path}'."
+                            ) from exc
+                        except OSError as exc:
+                            raise RuntimeError(
+                                "Failed to execute GraphicsMagick while saving "
+                                f"'{out_path}'. OS error: {exc}"
+                            ) from exc
+
+                        if result.returncode != 0:
+                            stderr_text = result.stderr.decode(errors="ignore").strip()
+                            raise RuntimeError(
+                                "GraphicsMagick failed while saving "
+                                f"'{out_path}'.\nstderr: {stderr_text}"
+                            )
+
+                    save_succeeded = True
+                finally:
+                    if not output_file.closed:
+                        output_file.close()
+                    if not save_succeeded:
+                        _remove_incomplete_output_file(out_path)
 
                 counter += 1
                 pbar.update(1)

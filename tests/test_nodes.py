@@ -39,6 +39,69 @@ class CommentNormalizationTests(unittest.TestCase):
         result.decode("utf-8")
 
 
+class OutputDirectoryTests(unittest.TestCase):
+    def test_rejects_windows_drive_relative_paths(self):
+        for output_dir in ("C:foo", "D:foo", "c:", "Z:folder\\image"):
+            with self.subTest(output_dir=output_dir):
+                with self.assertRaisesRegex(RuntimeError, "drive-relative"):
+                    nodes._resolve_base_output_dir(output_dir)
+
+    def test_resolves_normal_relative_path_below_comfy_output(self):
+        base_dir = os.path.abspath(os.path.join("test-output", "comfy-output"))
+
+        with mock.patch.object(
+            nodes,
+            "_get_comfy_output_directory",
+            return_value=base_dir,
+        ):
+            result = nodes._resolve_base_output_dir(os.path.join("foo", "images"))
+
+        self.assertEqual(
+            result,
+            os.path.normpath(os.path.join(base_dir, "foo", "images")),
+        )
+
+    @unittest.skipUnless(os.name == "nt", "Windows path behavior")
+    def test_accepts_windows_drive_absolute_paths(self):
+        for output_dir in (r"C:\foo", r"D:\foo"):
+            with self.subTest(output_dir=output_dir):
+                self.assertEqual(
+                    nodes._resolve_base_output_dir(output_dir),
+                    os.path.normpath(output_dir),
+                )
+
+
+class FilenameCounterTests(unittest.TestCase):
+    def test_next_counter_recognizes_five_digit_existing_files(self):
+        with tempfile.TemporaryDirectory() as save_dir:
+            Path(save_dir, "image_9999.jpg").touch()
+            Path(save_dir, "image_10000.jpg").touch()
+
+            self.assertEqual(nodes._next_counter(save_dir, "image"), 10001)
+
+    def test_atomic_reservation_retries_when_candidate_exists(self):
+        with tempfile.TemporaryDirectory() as save_dir:
+            first_path, first_counter, first_file = nodes._reserve_output_file(
+                save_dir,
+                "image",
+                1,
+            )
+            first_file.write(b"first reservation")
+            first_file.flush()
+            second_path, second_counter, second_file = nodes._reserve_output_file(
+                save_dir,
+                "image",
+                1,
+            )
+            first_file.close()
+            second_file.close()
+
+            self.assertEqual(first_counter, 1)
+            self.assertEqual(second_counter, 2)
+            self.assertNotEqual(first_path, second_path)
+            self.assertEqual(Path(first_path).read_bytes(), b"first reservation")
+
+
 class CommentFileTests(unittest.TestCase):
     def _save_with_mocked_gm(self, comment, run_side_effect=None):
         captured = {}
@@ -115,6 +178,33 @@ class CommentFileTests(unittest.TestCase):
             )
 
         self.assertFalse(os.path.exists(self.captured["path"]))
+
+    def test_removes_reserved_output_when_graphicsmagick_fails(self):
+        with tempfile.TemporaryDirectory() as output_dir:
+            with mock.patch.object(nodes, "_resolve_gm_command", return_value="gm"):
+                with mock.patch.object(
+                    nodes.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(
+                        ["gm"],
+                        1,
+                        b"",
+                        b"test failure",
+                    ),
+                ):
+                    with self.assertRaises(RuntimeError):
+                        nodes.GMImageJpegSave().save_images(
+                            [_FakeImageTensor()],
+                            "test",
+                            "none",
+                            "none",
+                            80,
+                            "4:2:2",
+                            False,
+                            output_dir=output_dir,
+                        )
+
+            self.assertEqual(list(Path(output_dir).glob("*.jpg")), [])
 
 
 if __name__ == "__main__":
