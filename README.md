@@ -74,6 +74,11 @@ The node saves JPEG files only. It does not return a preview or pass the input i
 - `output_dir`: Base output directory supplied by a connected string node
 - `label`: Additional filename and directory label, such as a checkpoint name
 - `comment`: Text stored in the JPEG comment field
+- `filename`: Optional filename stem, for example `Scene01`. Connect the Workflow Dispatcher output of the same name.
+
+A nonblank `filename` replaces the prefix, label and date in the filename. The saver appends the next counter and `.jpg`, for example `Scene01_0001.jpg`. A trailing `.jpg` or `.jpeg` is optional. Directory patterns still use the configured prefix and label. An unconnected, null or blank value uses the usual naming rules.
+
+Prefix an absolute path with `*` to save JPEGs directly in that folder, for example `*D:\Novel\images`. The node creates the folder if needed and skips the directory pattern and its label requirement for this save. File naming and numbering still apply. A missing or relative path after the asterisk raises an error.
 
 If `output_dir` is not connected or is empty, the standard ComfyUI output directory is used. Relative paths are resolved below the standard output directory. Absolute paths are used directly. Relative paths containing parent-directory traversal (`..`) are rejected. Windows-style drive-relative paths such as `C:foo` or `D:foo` are also rejected; use `foo` for a path below the ComfyUI output directory or `D:\foo` for an absolute path.
 

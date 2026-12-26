@@ -39,7 +39,69 @@ class CommentNormalizationTests(unittest.TestCase):
         result.decode("utf-8")
 
 
+class FilenameOverrideTests(unittest.TestCase):
+    def test_blank_filename_keeps_default_components(self):
+        for value in (None, "", "  "):
+            with self.subTest(value=value):
+                stem = nodes._build_filename_stem("image", "model", "20261226", value)
+                self.assertEqual(stem, "image_model_20261226")
+
+    def test_filename_override_is_a_single_component(self):
+        for value in ("第1話 Scene__01", "第1話 Scene__01.JPG", "第1話 Scene__01.jpeg"):
+            with self.subTest(value=value):
+                stem = nodes._build_filename_stem("image", "model", "20261226", value)
+                self.assertEqual(stem, "第1話 Scene__01")
+        stem = nodes._build_filename_stem("image", None, "", r"../folder\Scene01")
+        self.assertEqual(Path(stem).name, stem)
+        self.assertNotIn("/", stem)
+        self.assertNotIn("\\", stem)
+
+    def test_named_batch_keeps_directories_and_continues_counter(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            target = Path(temp_dir, "work", "checkpoint")
+            target.mkdir(parents=True)
+            existing = target / "Scene01_0001.jpg"
+            existing.write_bytes(b"keep")
+            tensor = _FakeImageTensor()
+            with mock.patch.object(nodes, "_resolve_gm_command", return_value="gm"), mock.patch.object(
+                nodes.subprocess, "run", return_value=subprocess.CompletedProcess(["gm"], 0)
+            ):
+                nodes.GMImageJpegSave().save_images(
+                    [tensor, tensor], "work", "prefix/label", "yyyyMMdd", 80, "4:2:2", False,
+                    output_dir=temp_dir, label="checkpoint", filename="Scene01",
+                )
+            self.assertEqual(existing.read_bytes(), b"keep")
+            self.assertEqual(
+                sorted(path.name for path in target.iterdir()),
+                ["Scene01_0001.jpg", "Scene01_0002.jpg", "Scene01_0003.jpg"],
+            )
+
+
 class OutputDirectoryTests(unittest.TestCase):
+    def test_direct_output_skips_subdirectories_and_pattern_label_check(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root, "第1話", "images")
+            result = nodes._build_save_dir(
+                "*" + str(target), "prefix/label/date", "image", None, "20261226"
+            )
+            self.assertEqual(Path(result), target)
+            self.assertTrue(target.is_dir())
+            self.assertEqual(list(target.iterdir()), [])
+
+            nested = nodes._build_save_dir(
+                str(target), "prefix/date", "image", None, "20261226"
+            )
+            self.assertEqual(Path(nested), target / "image" / "20261226")
+            with self.assertRaisesRegex(RuntimeError, "label"):
+                nodes._build_save_dir(str(target), "label", "image", None, "20261226")
+
+    def test_invalid_direct_output_cannot_fall_back_to_default(self):
+        for value in ("*", "*relative", "*D:relative", "**" + os.getcwd()):
+            with self.subTest(value=value), mock.patch.object(nodes.os, "makedirs") as mkdir:
+                with self.assertRaisesRegex(RuntimeError, "absolute path"):
+                    nodes._build_save_dir(value, "none", "image", None, "20261226")
+                mkdir.assert_not_called()
+
     def test_rejects_windows_drive_relative_paths(self):
         for output_dir in ("C:foo", "D:foo", "c:", "Z:folder\\image"):
             with self.subTest(output_dir=output_dir):
